@@ -184,7 +184,7 @@ def _file_version(path: str) -> str:
 
 
 def probe_report() -> str:
-    """诊断信息：OC 版本、窗口、UIA 定位结果。出问题时让用户跑 --probe 回传。"""
+    """诊断信息：OC 版本、窗口、两条取路径来源的明细。出问题时让用户跑 --probe 回传。"""
     lines = [f"SvnHud 诊断  {time.strftime('%Y-%m-%d %H:%M:%S')}",
              f"Python {sys.version.split()[0]}  OS {os.name}"]
     hwnd = find_oc_window()
@@ -196,37 +196,67 @@ def probe_report() -> str:
     exe = _proc_path(hwnd)
     lines.append(f"OC 路径: {exe}")
     lines.append(f"OC 版本: {_file_version(exe) or '未知'}")
-    lines.append(f"窗口标题: {_win_title(hwnd)!r}")
+    title = _win_title(hwnd)
+    lines.append(f"窗口标题: {title!r}")
     lines.append(f"窗口矩形: {window_bounds(hwnd)}")
     try:
         st = read_oc_state(hwnd) or {}
     except Exception as exc:
-        lines.append(f"UIA 读取异常: {exc}")
+        lines.append(f"读取异常: {exc}")
         return "\n".join(lines)
-    lines.append(f"地址栏路径: {st.get('path')!r}")
+
+    path = st.get("path")
     panes = st.get("panes") or []
+    lines.append("")
     lines.append(f"窗格数: {len(panes)}  {panes}")
-    lines.append(f"焦点窗格: {st.get('focused_pane')}")
-    try:
-        uia, UIA = _uia(), _types()
-        root = uia.ElementFromHandle(hwnd)
-        path_el, pane_els = scan_oc(root, uia, UIA)
-        aid = ""
-        try:
-            aid = path_el.CurrentAutomationId or "" if path_el is not None else ""
-        except Exception:
-            aid = ""
-        lines.append(f"地址栏元素 id: {aid or '(未命中已知 id，走控件扫描)'}")
-        pane_aids = []
-        for el in pane_els:
-            try:
-                pane_aids.append(el.CurrentAutomationId or "(无)")
-            except Exception:
-                pane_aids.append("(读取失败)")
-        lines.append(f"窗格元素 id: {pane_aids or '无'}")
-    except Exception as exc:
-        lines.append(f"UIA 检查异常: {exc}")
-    lines.append("结论: " + ("正常" if st.get("path") else "未取到路径，请把本文件发给维护者"))
+    lines.append(f"焦点窗格: {st.get('focused_pane')}   "
+                 f"活跃窗格提示: {st.get('pane_hint')}")
+    lines.append(f"路径来源: {st.get('src') or '无'}")
+    lines.append(f"取到的路径: {path!r}")
+
+    # UIA 候选明细：哪些被否、为什么
+    meta = st.get("uia") or {}
+    cands = meta.get("cands") or []
+    if cands:
+        lines.append("")
+        lines.append("UIA 候选（in_strip=落在窗格顶部条内，title_ok=与窗口标题相符）:")
+        for c in cands[:12]:
+            lines.append(f"  {c['value']!r}  via {c['how']}  "
+                         f"in_strip={c['in_strip']}  title_ok={c['title_ok']}  "
+                         f"rect={c['rect']}")
+    else:
+        lines.append("")
+        lines.append("UIA 候选: 无（地址栏在 UIA 树里没有可用文本）")
+
+    # 会话文件明细
+    info = st.get("settings") or {}
+    if info.get("dir"):
+        lines.append("")
+        lines.append(f"Settings 目录: {info['dir']}")
+        lines.append(f"ActiveBrowserNumber: {info.get('active_browser')}")
+        for p, pane, src, mt in (info.get("items") or [])[:12]:
+            lines.append(f"  SortOrder=0  pane={pane}  {src}  "
+                         f"{time.strftime('%H:%M', time.localtime(mt))}  {p!r}")
+    else:
+        lines.append("")
+        lines.append("Settings 目录: 未找到（已试安装目录与 %LOCALAPPDATA%）")
+
+    lines.append("")
+    if path:
+        if os.path.isdir(path):
+            wc = wc_root_of(path)
+            lines.append(f"路径存在: 是   工作副本: {wc or '否（状态条会隐藏，属正常）'}")
+            lines.append("结论: 正常")
+        else:
+            lines.append(f"路径存在: 否 —— {path!r} 不是有效目录，状态条会隐藏")
+            lines.append("结论: 取到的路径不可用，请把本文件发给维护者")
+    else:
+        t = (title or "").strip()
+        rootish = t in ("\\", "/") or bool(re.fullmatch(r"[A-Za-z]:[\\/]?", t))
+        if rootish:
+            lines.append("结论: 正常（当前在根目录 / 此电脑，不属于工作副本，状态条隐藏是对的）")
+        else:
+            lines.append("结论: 未取到路径，请把本文件发给维护者")
     return "\n".join(lines)
 
 
@@ -370,9 +400,9 @@ def _rect_of(el) -> tuple[int, int, int, int]:
 
 # ---------------------------------------------------------------- 元素定位（跨版本）
 # 不同 OneCommander 版本的 UI 框架不同，AutomationId 不保证一致：
-#   3.108 起（Rapidrive 框架）：地址栏 CurrentPathGet，文件列表 flb
-#   早期版本（WPF）：地址栏/列表的 AutomationId 可能是别的名字，甚至没有
-# 所以先按候选 id 找，找不到再按控件类型扫描。
+#   3.108（当前验证版本）：地址栏 CurrentPathGet，文件列表 flb
+#   3.3.6：地址栏只剩类型名（Rapidrive.PathData），无可用 AutomationId
+# 所以先按候选 id 找，找不到再按控件类型扫描（扫描结果还需几何 + 标题校验）。
 PATH_AIDS = ("CurrentPathGet", "CurrentPath", "CurrentPathSet",
              "AddressBar", "PathBar", "PathBox", "FilePathBox")
 PANE_AIDS = ("flb", "FileList", "files", "ListView")
@@ -380,6 +410,7 @@ CT_EDIT = 50004      # ControlType Edit
 CT_LIST = 50008      # ControlType List
 CT_DATAGRID = 50029  # ControlType DataGrid
 CT_TEXT = 50020      # ControlType Text
+PANE_TOP_STRIP = 70  # 地址栏在窗格上沿以上的高度范围（排除驱动器面板的关键）
 
 
 def _value_of(el, UIA) -> str:
@@ -398,12 +429,42 @@ def _name_of(el) -> str:
         return ""
 
 
+def _pathlike(v: str) -> bool:
+    """语法上像路径即可（不要求存在）——用于判断候选，是否存在另行判断。"""
+    if not v:
+        return False
+    v = v.strip().strip('"')
+    if len(v) < 2:
+        return False
+    return bool(re.match(r"^[A-Za-z]:[\\/]", v) or v.startswith("\\\\")
+                or v.startswith("/"))
+
+
 def _looks_like_dir(v: str) -> bool:
-    if not v or len(v) < 3:
+    if not _pathlike(v):
         return False
-    if not (re.match(r"^[A-Za-z]:[\\/]", v) or v.startswith("\\\\") or v.startswith("/")):
+    return os.path.isdir(v.strip().strip('"'))
+
+
+def _title_ok(val: str, title: str) -> bool:
+    """OneCommander 的标题就是活跃目录名（根目录时就是路径本身）。
+
+    用于否掉驱动器面板、最近访问列表这类"看着像路径"的文本。
+    """
+    t = (title or "").strip()
+    if not t:
+        return True
+    tl = t.lower()
+    v = (val or "").strip().strip('"')
+    if v.lower() == tl:                      # 根目录：标题就是 "\" 或 "E:\"
+        return True
+    stem = v.rstrip("\\/")
+    if not stem:
         return False
-    return os.path.isdir(v)
+    b = os.path.basename(stem).lower()
+    if not b:
+        return False
+    return b == tl or tl.startswith(b + " ")
 
 
 def _alive(el) -> bool:
@@ -453,16 +514,30 @@ def _iter_desc(root, uia, max_nodes: int = 5000, max_depth: int = 16):
         yield from walk(start, 1)
 
 
-def scan_oc(root, uia, UIA):
-    """一次遍历同时找出地址栏元素与两个窗格元素。
+def _in_pane_strip(rect, panes) -> int | None:
+    """候选是否落在某个窗格的顶部条（地址栏/面包屑所在的那一条）内。
 
-    返回 (path_el, pane_els)。path_el 的取值优先级：
-    候选 AutomationId → 值为目录的 Edit → 名字为目录的 Text。
+    OneCommander 的地址栏位于窗格上沿以上；驱动器信息面板、侧栏的文本
+    y 坐标都在别处，据此可以把它们排除掉。
     """
-    path_el = None
-    path_edit = None
-    path_text = None
+    if rect is None or not panes:
+        return None
+    x0, y0, x1, y1 = rect
+    for i, (l, t, r, b) in enumerate(panes):
+        if (l - 6 <= x0 and x1 <= r + 6
+                and (t - PANE_TOP_STRIP) <= y0 and y1 <= t + 14):
+            return i
+    return None
+
+
+def scan_oc(root, uia, UIA, title: str = ""):
+    """一次遍历：定位两个窗格 + 候选地址栏元素。
+
+    返回 (path_el, pane_els, meta)。meta 记录选中原因与所有候选的否决理由，
+    供 --probe 输出——「取到了路径」不等于「取对了路径」。
+    """
     pane_aid, pane_ct = [], []
+    cands = []          # (value, rect, how, el)
 
     for el, _depth in _iter_desc(root, uia):
         try:
@@ -470,24 +545,30 @@ def scan_oc(root, uia, UIA):
             ct = el.CurrentControlType
         except Exception:
             continue
-        if path_el is None and aid in PATH_AIDS and (_value_of(el, UIA) or _name_of(el)):
-            path_el = el
-        if path_edit is None and ct == CT_EDIT and _looks_like_dir(_value_of(el, UIA)):
-            path_edit = el
-        if path_text is None and ct == CT_TEXT and _looks_like_dir(_name_of(el)):
-            path_text = el
         r = _safe_rect(el)
-        if r is None:
-            continue
-        w, h = r[2] - r[0], r[3] - r[1]
-        if aid in PANE_AIDS and w > 80 and h > 80:
-            pane_aid.append(el)
-        elif ct in (CT_LIST, CT_DATAGRID) and aid != "pathlistbox" and w > 120 and h > 120:
-            pane_ct.append(el)
+        if r is not None:
+            w, h = r[2] - r[0], r[3] - r[1]
+            if aid in PANE_AIDS and w > 80 and h > 80:
+                pane_aid.append(el)
+            elif (ct in (CT_LIST, CT_DATAGRID) and aid != "pathlistbox"
+                  and w > 120 and h > 120):
+                pane_ct.append(el)
 
-    # 优先用 id 命中的窗格；没有就退回按控件类型扫到的
+        # 候选地址栏：已知 id / 值为路径的 Edit / 名字为路径的 Text
+        if aid in PATH_AIDS:
+            v = (_value_of(el, UIA) or _name_of(el)).strip()
+            if _pathlike(v):
+                cands.append((v, r, f"id:{aid}", el))
+        elif ct == CT_EDIT:
+            v = _value_of(el, UIA).strip()
+            if _pathlike(v):
+                cands.append((v, r, "edit", el))
+        elif ct == CT_TEXT:
+            v = _name_of(el).strip()
+            if _pathlike(v):
+                cands.append((v, r, "text", el))
+
     panes = pane_aid or pane_ct
-    # 同矩形去重（嵌套容器会重复），再按面积取最大的两个
     uniq, seen = [], set()
     for el in panes:
         r = _safe_rect(el)
@@ -499,7 +580,30 @@ def scan_oc(root, uia, UIA):
         uniq.sort(key=lambda x: (x[1][2] - x[1][0]) * (x[1][3] - x[1][1]), reverse=True)
         uniq = uniq[:2]
     uniq.sort(key=lambda x: x[1][0])
-    return (path_el or path_edit or path_text), [el for el, _ in uniq]
+    pane_rects = [r for _el, r in uniq]
+
+    meta = {"path": None, "pane": None, "verified": False,
+            "loose": None, "cands": []}
+    best = None
+    for v, r, how, el in cands:
+        idx = _in_pane_strip(r, pane_rects)
+        ok_geo = idx is not None
+        ok_title = _title_ok(v, title)
+        meta["cands"].append({"value": v, "rect": r, "how": how,
+                              "in_strip": ok_geo, "title_ok": ok_title})
+        if ok_geo and ok_title:
+            score = 2 + (1 if len(v.rstrip("\\/")) > 3 else 0)
+            if best is None or score > best[0]:
+                best = (score, el, v, idx)
+        elif ok_title and meta["loose"] is None:
+            meta["loose"] = v            # 仅标题对得上，几何没验过
+
+    if best is not None:
+        _s, path_el, v, idx = best
+        meta.update(path=v, pane=idx, verified=True)
+    else:
+        path_el = None
+    return path_el, [el for el, _r in uniq], meta
 
 
 def find_path_element(root, uia, UIA):
@@ -510,6 +614,118 @@ def find_path_element(root, uia, UIA):
 def find_pane_elements(root, uia, UIA) -> list:
     """兼容旧调用：只取窗格元素。"""
     return scan_oc(root, uia, UIA)[1]
+
+
+# ---------------------------------------------------------------- 设置文件来源
+TABS_RE = re.compile(r"^Tabs(Personal)?([0-9A-Za-z]*)\.json$", re.I)
+
+
+def oc_settings_dirs(hwnd: int = 0) -> list[str]:
+    """OneCommander 的 Settings 目录候选。
+
+    3.3.6 放在安装目录下（…\\OneCommander\\Settings），新版放在
+    %LOCALAPPDATA%\\OneCommander\\Settings，两种都试。
+    """
+    out: list[str] = []
+    if hwnd:
+        exe = _proc_path(hwnd)
+        if exe:
+            out.append(os.path.join(os.path.dirname(exe), "Settings"))
+    for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA")):
+        if base:
+            out.append(os.path.join(base, "OneCommander", "Settings"))
+    seen, res = set(), []
+    for d in out:
+        k = os.path.normcase(d)
+        if k in seen or not os.path.isdir(d):
+            continue
+        seen.add(k)
+        res.append(d)
+    return res
+
+
+def _load_json(path: str):
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def settings_paths(hwnd: int = 0) -> dict:
+    """从 OC 的会话文件里读活跃目录。
+
+    3.3.6：TabsPersonal1.json / TabsPersonal2.json，SortOrder==0 的那条是
+    该窗格当前标签；Window-Personal.json 的 ActiveBrowserNumber 指出哪个窗格活跃。
+    新版：单一 Tabs<id>.json，同样按 SortOrder==0 取。
+    """
+    out = {"dir": None, "active_browser": None, "items": [], "stamp": None}
+    for d in oc_settings_dirs(hwnd):
+        names = set(os.listdir(d))
+        tabs = sorted(n for n in names if TABS_RE.match(n))
+        if not tabs:
+            continue
+        win = None
+        for wn in ("Window-Personal.json", "Window.json"):
+            if wn in names:
+                win = _load_json(os.path.join(d, wn))
+                break
+        ab = win.get("ActiveBrowserNumber") if isinstance(win, dict) else None
+        items, stamps = [], []
+        for n in tabs:
+            p = os.path.join(d, n)
+            try:
+                stamps.append(os.path.getmtime(p))
+            except OSError:
+                pass
+            data = _load_json(p)
+            if not isinstance(data, list):
+                continue
+            m = TABS_RE.match(n)
+            pane = None
+            if m.group(1) and m.group(2).isdigit():
+                pane = int(m.group(2)) - 1      # TabsPersonal1 -> 左窗格
+            for e in data:
+                if not isinstance(e, dict) or e.get("SortOrder") != 0:
+                    continue
+                fp = (e.get("FullPath") or "").strip()
+                if _pathlike(fp):
+                    items.append((fp, pane, n, stamps[-1] if stamps else 0.0))
+        if not items:
+            continue
+        out.update(dir=d, items=items,
+                   active_browser=ab if isinstance(ab, int) else None,
+                   stamp=(max(stamps) if stamps else 0.0, len(items)))
+        break
+    return out
+
+
+def pick_settings_path(info: dict, title: str = ""):
+    """在会话文件的候选里挑一条。
+
+    标题就是活跃目录名，所以：只要标题看着像目录名，就必须有候选对得上，
+    否则宁可返回 None（状态条隐藏），也不拿一个陈旧路径去显示——
+    这正是 3.3.6 上「显示错误目录」的根源。
+    """
+    items = info.get("items") or []
+    if not items:
+        return None
+    strict = bool((title or "").strip())
+    best, best_key = None, None
+    for path, pane, src, mt in items:
+        ok_title = _title_ok(path, title)
+        if strict and not ok_title:
+            continue
+        key = (1 if ok_title else 0, 1 if os.path.isdir(path) else 0, mt)
+        if best_key is None or key > best_key:
+            best, best_key = (path, pane, src), key
+    if best is None:
+        return None
+    path, pane, src = best
+    if pane is None:
+        pane = info.get("active_browser")
+    return path, pane, src
+
 
 
 def _safe_rect(el):
@@ -523,7 +739,10 @@ def _safe_rect(el):
 
 
 def read_oc_state(hwnd: int) -> dict | None:
-    """返回 {path, panes:[rect...], focused_pane:int|None}（整树遍历，约 460ms，仅自检用）。"""
+    """返回 {path, src, panes, focused_pane, uia, settings, title}（整树遍历，仅自检用）。
+
+    取路径顺序：UIA 且几何+标题都通过 → OC 会话文件 → UIA 仅标题通过。
+    """
     uia = _uia()
     UIA = _types()
     try:
@@ -532,12 +751,13 @@ def read_oc_state(hwnd: int) -> dict | None:
         return None
     if not _alive(root):
         return None
-    out: dict = {"path": None, "panes": [], "focused_pane": None}
+    title = _win_title(hwnd)
+    out: dict = {"path": None, "src": None, "panes": [], "focused_pane": None,
+                 "title": title, "uia": None, "settings": None, "pane_hint": None}
 
     # 活跃目录与窗格（一次遍历）
-    path_el, pane_els = scan_oc(root, uia, UIA)
-    if path_el is not None:
-        out["path"] = _value_of(path_el, UIA) or _name_of(path_el) or None
+    path_el, pane_els, meta = scan_oc(root, uia, UIA, title)
+    out["uia"] = meta
 
     panes = []
     for el in pane_els:
@@ -546,6 +766,21 @@ def read_oc_state(hwnd: int) -> dict | None:
             panes.append(r)
     panes.sort(key=lambda r: r[0])
     out["panes"] = panes
+
+    if path_el is not None and meta.get("verified"):
+        out["path"] = meta["path"]
+        out["src"] = "uia"
+        out["pane_hint"] = meta.get("pane")
+    else:
+        info = settings_paths(hwnd)
+        out["settings"] = info
+        pick = pick_settings_path(info, title)
+        if pick is not None:
+            out["path"], out["pane_hint"], _src = pick
+            out["src"] = "settings"
+        elif meta.get("loose"):
+            out["path"] = meta["loose"]
+            out["src"] = "uia-loose"
 
     # 焦点落在哪个窗格（用中心点判定，窗口边缘的元素也能落到正确窗格）
     try:
@@ -591,6 +826,12 @@ class OcWatcher(QtCore.QThread):
         self._last_focus: int | None = None
         self._evid_at = 0.0
         self._path_pane: dict = {}     # 目录 -> 上次出现在哪个窗格
+        self._meta: dict = {}
+        self._path_rect = None
+        self._title = ""
+        self._settings: dict = {}
+        self._set_at = 0.0
+        self._loose: str | None = None
         self.clicker: ClickSampler | None = None
 
     # -------------------------------------------------- 外部接口
@@ -631,6 +872,8 @@ class OcWatcher(QtCore.QThread):
             self.hwnd = find_oc_window()
             self._path_el = None
             self._pane_els = []
+            self._settings = {}
+            self._loose = None
             self._last_focus = None      # 换了窗口，旧焦点结论作废
             self._active_idx = None
             self._last_path = None
@@ -644,11 +887,11 @@ class OcWatcher(QtCore.QThread):
         self._track_click()
         if not self._ensure_refs():
             return {"visible": False}
-        path = self._read_path()
-        if not path:
-            return {"visible": False}
         panes = self._read_panes()
         if not panes:
+            return {"visible": False}
+        path, src, pane_hint = self._read_path()
+        if not path:
             return {"visible": False}
 
         # 换目录那一刻鼠标所在的窗格，就是刚被激活的窗格（比焦点可靠：OC 经常把键盘焦点
@@ -698,6 +941,11 @@ class OcWatcher(QtCore.QThread):
         else:
             idx = self._pane_at_cursor(panes, top_pad=0) or 0
         self._active_idx = idx
+        # 设置文件来源自带「哪个窗格活跃」的答案（ActiveBrowserNumber），比光标/焦点更硬
+        if src == "settings" and pane_hint is not None and 0 <= pane_hint < len(panes):
+            idx = pane_hint
+            self._active_idx = idx
+            self._remember_path(path, idx)
         # 高置信度结论记进「目录 -> 窗格」表，以后同一目录不用再猜
         if evid_fresh or focus_changed:
             self._remember_path(path, idx)
@@ -705,7 +953,7 @@ class OcWatcher(QtCore.QThread):
         key = (path, idx, rect)
         if key != self._last_key:
             self._last_key = key
-            self._log(f"path={path} pane={idx}/{len(panes)} focus={focus_idx} "
+            self._log(f"src={src} path={path} pane={idx}/{len(panes)} focus={focus_idx} "
                       f"focuschg={focus_changed} evid={evid_fresh} "
                       f"clk={clk[:2] if clk else None} rect={rect}")
         return {"visible": bool(self._wc_root(path)), "path": path,
@@ -726,39 +974,74 @@ class OcWatcher(QtCore.QThread):
     # -------------------------------------------------- 元素引用
     def _ensure_refs(self) -> bool:
         now = time.time()
-        if (self._path_el is not None and self._pane_els
+        if (self._pane_els and (self._path_el is not None or self._settings)
                 and not self._force and now - self._disc_at < DISCOVER_EVERY):
             return True
         self._force = False
         try:
             uia, UIA = _uia(), _types()
             root = uia.ElementFromHandle(self.hwnd)
-            self._path_el, self._pane_els = scan_oc(root, uia, UIA)
+            self._title = _win_title(self.hwnd)
+            self._path_el, self._pane_els, self._meta = scan_oc(
+                root, uia, UIA, self._title)
+            self._path_rect = None
+            if self._path_el is not None:
+                self._path_rect = _safe_rect(self._path_el)
+            self._settings = settings_paths(self.hwnd)
+            self._set_at = now
             self._disc_at = now
             if self._path_el is None:
-                self._log("未找到地址栏元素（OneCommander 版本可能不同），已尝试 "
-                          + "/".join(PATH_AIDS) + " 与控件扫描")
-                return False
+                self._log("UIA 未取到地址栏（已试 "
+                          + "/".join(PATH_AIDS) + " 与控件扫描），"
+                          f"改用会话文件：{self._settings.get('dir') or '未找到 Settings 目录'}")
             return bool(self._pane_els)
         except Exception as exc:
             self._path_el = None
             self._pane_els = []
+            self._meta = {}
             self._log(f"UIA 定位失败：{exc}")
             return False
 
-    def _read_path(self) -> str | None:
+    def _read_settings(self) -> dict:
+        now = time.time()
+        if now - self._set_at < 2.0:
+            return self._settings
+        self._settings = settings_paths(self.hwnd)
+        self._set_at = now
+        return self._settings
+
+    def _read_path(self):
+        """返回 (path, 来源, 窗格提示)。来源：uia / settings / uia-loose。"""
+        title = _win_title(self.hwnd)
+        # ① UIA：几何（窗格顶部条内）+ 标题双重校验
         el = self._path_el
-        if el is None:
-            return None
-        UIA = _types()
-        v = _value_of(el, UIA)
-        if v:
-            return v
-        n = _name_of(el)          # 非编辑态地址栏只有 Name
-        if _looks_like_dir(n):
-            return n
-        self._path_el = None      # 元素失效，下一轮重建
-        return None
+        if el is not None:
+            UIA = _types()
+            try:
+                v = (_value_of(el, UIA) or _name_of(el)).strip()
+            except Exception:
+                v = ""
+                self._path_el = None
+            if v and _pathlike(v):
+                r = _safe_rect(el)
+                if r is not None:
+                    self._path_rect = r
+                if (_in_pane_strip(self._path_rect, self._last_panes) is not None
+                        and _title_ok(v, title)):
+                    return v, "uia", None
+                if _title_ok(v, title):
+                    self._loose = v
+            elif v:
+                self._path_el = None      # 元素失效，下一轮重建
+        # ② OC 会话文件（3.3.6 的地址栏在 UIA 里读不到，只能靠它）
+        pick = pick_settings_path(self._read_settings(), title)
+        if pick is not None:
+            return pick[0], "settings", pick[1]
+        # ③ 仅标题对得上的 UIA 文本（老版本兜底）
+        loose = getattr(self, "_loose", None)
+        if loose:
+            return loose, "uia-loose", None
+        return None, None, None
 
     def _read_panes(self) -> list:
         out = []

@@ -6,7 +6,7 @@
 
 <img src="docs/images/hud-bar.png" width="760">
 
-> 运行环境：Windows 10 / 11（64 位）。程序已打包为独立可执行文件，运行的电脑上无需安装 Python；配置文件和日志存放在 `%APPDATA%\SvnHud\`。
+> 运行环境：Windows 10 / 11（64 位），One Commander **3.108**（其他版本见「版本兼容性」）。程序已打包为独立可执行文件，运行的电脑上无需安装 Python；配置文件和日志存放在 `%APPDATA%\SvnHud\`。
 
 ---
 
@@ -25,7 +25,7 @@ One Commander 没有向第三方开放工具栏、状态栏或自定义命令的
 
 | 数据 | 来源 |
 |---|---|
-| 当前活动窗格与所在路径 | 通过 Windows UI Automation 读取 One Commander 地址栏文本与文件窗格的屏幕矩形；元素定位先按已知 AutomationId 查找，取不到时按控件类型扫描。活动窗格结合键盘焦点与鼠标位置判断 |
+| 当前活动窗格与所在路径 | 优先读取 One Commander 自己的会话文件：`Tabs*.json` 中 `SortOrder` 为 0 的记录即当前标签的目录，`Window-Personal.json` 的 `ActiveBrowserNumber` 指出活跃窗格。取不到时退回 Windows UI Automation 读取地址栏文本，并要求该文本同时满足「位于窗格顶部条内」与「末级目录名与窗口标题一致」两项校验 |
 | 本地改动与远程版本 | 在本机执行 `svn status`、`svn info` 查询 |
 | 文件的 SVN 链接 | 直接读取本地版本库目录 `.svn/wc.db` 中的记录，不依赖 `svn.exe` |
 | 提交、更新、查看日志 | 调用本机已安装的 TortoiseSVN（`TortoiseProc.exe`），沿用其原生对话框界面 |
@@ -105,9 +105,23 @@ SvnClip\            ← 必须与 SvnHud.exe 放在同一目录，右键命令�
 | 项 | 要求 |
 |---|---|
 | 系统 | Windows 10 / 11 |
-| One Commander | 必需。状态栏依附于它的文件窗格；在 3.108 上验证通过，其他版本见「已知限制」第 2 条 |
+| One Commander | 必需。状态栏依附于它的文件窗格；**仅 3.108 已验证**，其余版本见下方「版本兼容性」 |
 | TortoiseSVN | 建议安装。未安装时，「更新 / 提交 / 日志」和「复制 SVN 链接」不可用，复制文件名功能不受影响 |
 | Python | 仅在从源码运行或打包时需要 |
+
+### 版本兼容性
+
+本工具不调用 One Commander 的私有接口，只依赖两项外部可见的信息：窗格顶部条的界面结构（通过 Windows UI Automation 只读查询），以及 One Commander 自己写出的会话文件（`Tabs*.json`、`Window-Personal.json`）。这两项都不属于公开约定，会随版本调整，因此无法承诺跨版本通用。
+
+| One Commander 版本 | 状态 | 说明 |
+|---|---|---|
+| 3.108.0（当前最新） | 已验证 | 2026-03-06 发布。界面读取与会话文件两条路径均正常 |
+| 3.3.6 | 实测不可用 | 地址栏在界面层只剩类型名（`Rapidrive.PathData` 等），会话文件格式也不同；两条路径都取不到活跃目录，状态栏不会出现 |
+| 其他版本 | 未验证 | 不保证可用，表现以 `SvnHud.exe --probe` 的输出为准 |
+
+官方发布说明中没有与界面结构或路径获取方式相关的条目，无法据此确定变更发生在哪一版，因此上表只列实测结果，不做版本区间推断。
+
+需要在其他版本上试用时，先运行 `SvnHud.exe --probe`，把 `%APPDATA%\SvnHud\probe.txt` 一并反馈。能否适配，取决于该版本是否仍能通过上述两项信息定位到活跃目录。
 
 ---
 
@@ -120,15 +134,15 @@ SvnClip\            ← 必须与 SvnHud.exe 放在同一目录，右键命令�
 | 提示「未纳入版本库」 | 目标文件仍是 `?` 未纳入状态，先执行 `svn add`；文件夹可直接复制链接 |
 | 提示「认证失败」 | 先用 TortoiseSVN 手动执行一次更新或提交，并勾选保存凭据；凭据会写入 Windows 凭据管理器，之后本工具直接复用。**本工具本身不保存任何密码。** |
 | 状态栏显示在非当前活动的窗格上 | 见「已知限制」第一条。在目标窗格内单击一次即可重新定位 |
-| 状态栏完全不显示、且换目录无效 | 先确认 One Commander 主窗口能被识别：运行 `SvnHud.exe --probe`，报告会给出窗口句柄、OC 版本、地址栏是否取到。若「地址栏路径」为 `None`，说明该版本的 UI 标识未被覆盖，把 `%APPDATA%\SvnHud\probe.txt` 一并反馈 |
+| 状态栏完全不显示、且换目录无效 | 先确认 One Commander 版本：本文档只覆盖 3.108，其他版本见「版本兼容性」。版本无误时运行 `SvnHud.exe --probe`，报告会给出窗口句柄、OC 版本、地址栏是否取到。若「路径来源」为「无」，把 `%APPDATA%\SvnHud\probe.txt` 一并反馈 |
 | 安全软件报毒 | 未做数字签名的 PyInstaller 打包程序属于常见误报，加入安全软件的信任列表即可 |
 
 ---
 
 ## 已知限制
 
-1. **窗格位置靠推断，并非 One Commander 直接提供。** One Commander 没有暴露「哪个窗格处于活动状态」的接口，只能结合焦点变化与鼠标位置判断；如果只用键盘切换窗格、鼠标停留在另一侧，定位可能出现短暂偏差。
-2. **地址栏定位依赖 UI Automation 的元素标识。** 不同 One Commander 版本（以及同一版本的不同 UI 框架）暴露的 AutomationId 不一致，本项目已内置多组候选标识与控件扫描作为兜底；若某个版本完全无法定位，请运行 `SvnHud.exe --probe` 生成诊断报告，见「故障排查」。
+1. **活跃窗格以 One Commander 自己记录的 `ActiveBrowserNumber` 为准。** 该值不可用时才退回「焦点变化 + 鼠标位置」推断；若只用键盘切换窗格、鼠标停留在另一侧，推断结果可能出现短暂偏差。
+2. **状态栏依赖 One Commander 的界面结构与会话文件，跨版本不通用。** 目前仅 3.108 验证可用；3.3.6 上两条路径都取不到活跃目录，状态栏不会显示，也不会退化成显示一个猜测的目录。其他版本请先对照「版本兼容性」。
 3. **可执行文件未做数字签名**，首次运行时可能被 SmartScreen 拦截。
 4. **右键菜单项只能注册到扩展区域。** 这是 Windows 右键菜单扩展机制的限制，并非本项目的选择。
 
@@ -167,4 +181,4 @@ SvnClip\            ← 必须与 SvnHud.exe 放在同一目录，右键命令�
 
 ---
 
-<sub>English summary: an independent SVN companion utility for One Commander — a status bar over the active pane providing one-click update / commit / log via TortoiseSVN's native dialogs, plus a shell submenu to copy file names and SVN URLs. Does not modify or redistribute One Commander. Windows 10/11; requires One Commander (and optionally TortoiseSVN). Not affiliated with One Commander.</sub>
+<sub>English summary: an independent SVN companion utility for One Commander — a status bar over the active pane providing one-click update / commit / log via TortoiseSVN's native dialogs, plus a shell submenu to copy file names and SVN URLs. Does not modify or redistribute One Commander. Windows 10/11; requires One Commander 3.108 (verified only on that version) and optionally TortoiseSVN. Not affiliated with One Commander.</sub>
