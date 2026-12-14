@@ -1,0 +1,15 @@
+# 打包产物与临时文件
+build/
+dist/
+__pycache__/
+*.pyc
+*.spec
+build_log.txt
+
+# 多选聚合的临时队列
+clipq/
+使用说明.txt.orig-bak
+_preview.html
+
+# 生成物与预览
+_preview*.html

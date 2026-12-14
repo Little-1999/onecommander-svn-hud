@@ -1,0 +1,42 @@
+重新打包（需 Python 3.10+ 且已安装 pyside6 / comtypes / pyinstaller）
+----------------------------------------------------------------
+在 svn-hud 目录下执行。
+
+1) 浮动条（单文件，体积大、启动慢，但只有一个 exe）：
+
+  python -m PyInstaller --noconfirm --clean --onefile --noconsole ^
+    --name SvnHud ^
+    --exclude-module tkinter ^
+    --exclude-module PySide6.Qt3DCore ^
+    --exclude-module PySide6.QtQml ^
+    --exclude-module PySide6.QtQuick ^
+    --exclude-module PySide6.QtTest ^
+    svn_hud.py
+
+  产物：dist\SvnHud.exe
+
+2) 右键复制（目录版，启动快 ~0.35s；单文件版要 1.2s，别用）：
+
+  python -m PyInstaller --noconfirm --clean --onedir --noconsole ^
+    --name SvnClip ^
+    svn_clip.py
+
+  产物：dist_onedir\SvnClip\ （整个目录拷到 SvnHud.exe 旁边）
+
+3) 图标（改过图标才需要跑；产物 assets\*.ico）：
+
+  python make_icons.py
+  xcopy assets\*.ico dist\SvnClip\icons\ /Y
+
+  安装/卸载右键项：
+
+  dist\SvnClip\SvnClip.exe --install
+  dist\SvnClip\SvnClip.exe --remove
+
+调试：
+  python svn_hud.py --selftest
+  python svn_clip.py --copy-name "某个文件"
+
+运行时依赖：
+  OneCommander（读活跃窗格路径与位置，UI Automation）
+  TortoiseSVN（TortoiseProc.exe 原生弹窗 + bin\svn.exe 静默查询/取 URL）
