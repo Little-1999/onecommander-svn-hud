@@ -93,6 +93,7 @@ BUBBLE_GAP = 8
 TICK_MS = 100          # UIA 轮询间隔：缓存元素后单次读取 < 3ms
 DISCOVER_EVERY = 5.0   # 每隔几秒重建一次 UIA 元素引用（防元素失效）
 IDLE_TICK_MS = 400     # 无窗口/失焦时的降频间隔
+HOLD_SECS = 2.0        # 状态瞬间取不到时沿用上一次结果的宽限（防条闪烁）
 TAB_PAD = 44           # 窗格上方标签栏高度：点标签也算点在该窗格
 
 # TortoiseSVN 原生弹窗一律不自动关闭（弹出来就由你手动关）
@@ -833,6 +834,8 @@ class OcWatcher(QtCore.QThread):
         self._set_at = 0.0
         self._loose: str | None = None
         self.clicker: ClickSampler | None = None
+        self._good = None              # (上一轮有效状态, 时间戳)：抖动时沿用
+        self._thr: dict = {}           # 日志节流：key -> 上次打印时间
 
     # -------------------------------------------------- 外部接口
     def refresh_now(self):
@@ -877,7 +880,9 @@ class OcWatcher(QtCore.QThread):
             self._last_focus = None      # 换了窗口，旧焦点结论作废
             self._active_idx = None
             self._last_path = None
+            self._good = None            # 换了窗口，旧状态作废
             if not self.hwnd:
+                self._log_throttled("no-hwnd", "未找到 OneCommander 主窗口")
                 return {"visible": False}
         if is_minimized(self.hwnd):
             return {"visible": False}
@@ -886,13 +891,13 @@ class OcWatcher(QtCore.QThread):
 
         self._track_click()
         if not self._ensure_refs():
-            return {"visible": False}
+            return self._hold("窗格元素未就绪")
         panes = self._read_panes()
         if not panes:
-            return {"visible": False}
+            return self._hold("窗格矩形未取到")
         path, src, pane_hint = self._read_path()
         if not path:
-            return {"visible": False}
+            return self._hold("活跃路径未取到")
 
         # 换目录那一刻鼠标所在的窗格，就是刚被激活的窗格（比焦点可靠：OC 经常把键盘焦点
         # 留在旧窗格的列表里，读出来永远是同一个值，不能当真相）
@@ -959,6 +964,29 @@ class OcWatcher(QtCore.QThread):
         return {"visible": bool(self._wc_root(path)), "path": path,
                 "right": rect[2], "bottom": rect[3], "pane": idx}
 
+    def _hold(self, why: str) -> dict:
+        """本轮没取到状态时，先沿用上一轮的结果，别让条闪没。
+
+        OneCommander 保存会话文件不是原子操作：滚动、切目录、算文件夹大小时
+        都会重写 Tabs*.json，正好读到写了一半的文件就会短暂取不到路径。
+        这种抖动不该被用户看见，给 HOLD_SECS 的宽限；超过宽限才真的隐藏。
+        """
+        now = time.time()
+        if self._good and now - self._good[1] <= HOLD_SECS:
+            st = dict(self._good[0])
+            st["held"] = why
+            return st
+        self._log_throttled("hide:" + why, f"隐藏：{why}")
+        return {"visible": False}
+
+    def _log_throttled(self, key: str, msg: str, secs: float = 5.0):
+        """同一条原因 5 秒内只写一次，避免 10Hz 轮询把日志刷爆。"""
+        now = time.time()
+        if now - self._thr.get(key, 0.0) < secs:
+            return
+        self._thr[key] = now
+        self._log(msg)
+
     def _log(self, msg: str):
         """cfg 里 debug=true 时把状态变化写进 hud.log，便于排查「没跟过去」这类问题。"""
         if not self.cfg.get("debug"):
@@ -982,18 +1010,34 @@ class OcWatcher(QtCore.QThread):
             uia, UIA = _uia(), _types()
             root = uia.ElementFromHandle(self.hwnd)
             self._title = _win_title(self.hwnd)
-            self._path_el, self._pane_els, self._meta = scan_oc(
-                root, uia, UIA, self._title)
+            path_el, pane_els, meta = scan_oc(root, uia, UIA, self._title)
+            self._path_el = path_el
+            self._meta = meta
+            # 只过了标题、没过几何的候选（OC 的地址栏元素常常没有 BoundingRectangle，
+            # rect 为 None 时几何校验必然失败）。以前只存在 meta 里、没落到实例上，
+            # 导致「UIA 读到了文本但取不到路径」，会话文件一抖动条就消失。
+            self._loose = (meta or {}).get("loose")
+            if pane_els:
+                self._pane_els = pane_els
+            else:
+                # 扫不到窗格多半是 OC 正在滚动/重建列表（UIA 树暂时不完整），
+                # 保留上一轮的元素，别把条直接掐掉
+                self._log_throttled("no-panes", "本次扫描未找到窗格元素，沿用上一轮")
             self._path_rect = None
             if self._path_el is not None:
                 self._path_rect = _safe_rect(self._path_el)
-            self._settings = settings_paths(self.hwnd)
+            self._settings = self._scan_settings()
             self._set_at = now
             self._disc_at = now
             if self._path_el is None:
+                cands = (self._meta or {}).get("cands") or []
+                brief = "；".join(
+                    f"{c['value'][:36]} geo={c['in_strip']} title={c['title_ok']}"
+                    for c in cands[:4]) or "无候选"
                 self._log("UIA 未取到地址栏（已试 "
-                          + "/".join(PATH_AIDS) + " 与控件扫描），"
-                          f"改用会话文件：{self._settings.get('dir') or '未找到 Settings 目录'}")
+                          + "/".join(PATH_AIDS) + " 与控件扫描），候选："
+                          + brief + "，改用会话文件："
+                          + f"{self._settings.get('dir') or '未找到 Settings 目录'}")
             return bool(self._pane_els)
         except Exception as exc:
             self._path_el = None
@@ -1002,17 +1046,29 @@ class OcWatcher(QtCore.QThread):
             self._log(f"UIA 定位失败：{exc}")
             return False
 
+    def _scan_settings(self) -> dict:
+        """读会话文件；读到空结果视为撞上 OC 正在重写，隔一拍再读一次。"""
+        info = settings_paths(self.hwnd)
+        if not info.get("items"):
+            self.msleep(40)
+            again = settings_paths(self.hwnd)
+            if again.get("items"):
+                info = again
+        return info
+
     def _read_settings(self) -> dict:
         now = time.time()
         if now - self._set_at < 2.0:
             return self._settings
-        self._settings = settings_paths(self.hwnd)
+        self._settings = self._scan_settings()
         self._set_at = now
         return self._settings
 
     def _read_path(self):
         """返回 (path, 来源, 窗格提示)。来源：uia / settings / uia-loose。"""
         title = _win_title(self.hwnd)
+        if title != self._title:
+            self._force = True        # 标题变了说明换了目录，立刻重扫一次
         # ① UIA：几何（窗格顶部条内）+ 标题双重校验
         el = self._path_el
         if el is not None:
@@ -1034,12 +1090,17 @@ class OcWatcher(QtCore.QThread):
             elif v:
                 self._path_el = None      # 元素失效，下一轮重建
         # ② OC 会话文件（3.3.6 的地址栏在 UIA 里读不到，只能靠它）
-        pick = pick_settings_path(self._read_settings(), title)
+        info = self._read_settings()
+        pick = pick_settings_path(info, title)
         if pick is not None:
             return pick[0], "settings", pick[1]
-        # ③ 仅标题对得上的 UIA 文本（老版本兜底）
+        self._log_throttled(
+            "no-pick",
+            f"会话文件无匹配：dir={info.get('dir') or '未找到 Settings'} "
+            f"items={len(info.get('items') or [])} 标题={title!r}")
+        # ③ 仅标题对得上的 UIA 文本（OC 的地址栏元素常常没有 BoundingRectangle）
         loose = getattr(self, "_loose", None)
-        if loose:
+        if loose and _title_ok(loose, title):
             return loose, "uia-loose", None
         return None, None, None
 
@@ -1461,6 +1522,9 @@ class Hud(QtWidgets.QWidget):
         self._path_text = ""
         self._anchor_right = None   # 右边界锚点（逻辑像素）
         self._anchor_bottom = None
+        self._raw_rect = None       # 已生效的窗格矩形（去抖基准）
+        self._pending_rect = None   # 等待稳定的新矩形
+        self._pending_at = 0.0
         self.bubble = Bubble()
 
         row = QtWidgets.QHBoxLayout(self)
@@ -1602,10 +1666,33 @@ class Hud(QtWidgets.QWidget):
         self.pane_rect = (0, 0, st["right"], st["bottom"])
         self.pane_idx = st.get("pane")
         self.set_path(self._short(self.path))
-        self.place(self.pane_rect)
+        self._place_settled(self.pane_rect)
         if not self.isVisible():
             self.show()
             self.place(self.pane_rect)
+
+    def _place_settled(self, rect):
+        """窗格矩形在滚动时会被 UIA 报成十几像素的抖动，稳定 150ms 再跟随。
+
+        否则条会跟着滚动条一路抖，看起来像「忽隐忽现」。
+        """
+        r, b = int(rect[2]), int(rect[3])
+        now = time.monotonic()
+        if self._raw_rect is None:
+            self._raw_rect = (r, b)
+            self.place(rect)
+            return
+        if abs(r - self._raw_rect[0]) <= 4 and abs(b - self._raw_rect[1]) <= 4:
+            return
+        if self._pending_rect != (r, b):
+            self._pending_rect = (r, b)
+            self._pending_at = now
+            return
+        if now - self._pending_at < 0.15:
+            return
+        self._raw_rect = (r, b)
+        self._pending_rect = None
+        self.place((0, 0, r, b))
 
     def _check_notify(self):
         """SvnClip 的反馈：条可见就取走并冒泡；不可见就留着让它自己弹框。"""

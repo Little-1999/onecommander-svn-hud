@@ -5,6 +5,7 @@ __pycache__/
 *.pyc
 *.spec
 build_log.txt
+build_hud.log
 
 # 多选聚合的临时队列
 clipq/
