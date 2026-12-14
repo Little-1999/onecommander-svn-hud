@@ -135,20 +135,134 @@ def _proc_name(hwnd: int) -> str:
         k32.CloseHandle(h)
 
 
+def _proc_path(hwnd: int) -> str:
+    pid = wintypes.DWORD()
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(1024)
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return ""
+    finally:
+        k32.CloseHandle(h)
+
+
+def _file_version(path: str) -> str:
+    """读 exe 的文件版本号，用于判断 OneCommander 版本。"""
+    if not path:
+        return ""
+    try:
+        ver = ctypes.WinDLL("version", use_last_error=True)
+        size = ver.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return ""
+        buf = ctypes.create_string_buffer(size)
+        if not ver.GetFileVersionInfoW(path, 0, size, buf):
+            return ""
+        ptr = ctypes.c_void_p()
+        ln = wintypes.UINT()
+        if not ver.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(ln)):
+            return ""
+
+        class FI(ctypes.Structure):
+            _fields_ = [("sig", wintypes.DWORD), ("struc", wintypes.DWORD),
+                        ("fvMS", wintypes.DWORD), ("fvLS", wintypes.DWORD),
+                        ("pvMS", wintypes.DWORD), ("pvLS", wintypes.DWORD),
+                        ("pad1", wintypes.DWORD), ("pad2", wintypes.DWORD),
+                        ("pad3", wintypes.DWORD), ("pad4", wintypes.DWORD),
+                        ("pad5", wintypes.DWORD), ("pad6", wintypes.DWORD),
+                        ("pad7", wintypes.DWORD), ("pad8", wintypes.DWORD)]
+
+        f = ctypes.cast(ptr, ctypes.POINTER(FI)).contents
+        return f"{f.fvMS >> 16}.{f.fvMS & 0xFFFF}.{f.fvLS >> 16}.{f.fvLS & 0xFFFF}"
+    except Exception:
+        return ""
+
+
+def probe_report() -> str:
+    """诊断信息：OC 版本、窗口、UIA 定位结果。出问题时让用户跑 --probe 回传。"""
+    lines = [f"SvnHud 诊断  {time.strftime('%Y-%m-%d %H:%M:%S')}",
+             f"Python {sys.version.split()[0]}  OS {os.name}"]
+    hwnd = find_oc_window()
+    lines.append(f"OC 窗口句柄: {hwnd}")
+    if not hwnd:
+        lines.append("结论: 没找到 OneCommander 主窗口（进程名需为 "
+                     + " / ".join(OC_PROCESS_NAMES) + "）")
+        return "\n".join(lines)
+    exe = _proc_path(hwnd)
+    lines.append(f"OC 路径: {exe}")
+    lines.append(f"OC 版本: {_file_version(exe) or '未知'}")
+    lines.append(f"窗口标题: {_win_title(hwnd)!r}")
+    lines.append(f"窗口矩形: {window_bounds(hwnd)}")
+    try:
+        st = read_oc_state(hwnd) or {}
+    except Exception as exc:
+        lines.append(f"UIA 读取异常: {exc}")
+        return "\n".join(lines)
+    lines.append(f"地址栏路径: {st.get('path')!r}")
+    panes = st.get("panes") or []
+    lines.append(f"窗格数: {len(panes)}  {panes}")
+    lines.append(f"焦点窗格: {st.get('focused_pane')}")
+    try:
+        uia, UIA = _uia(), _types()
+        root = uia.ElementFromHandle(hwnd)
+        path_el, pane_els = scan_oc(root, uia, UIA)
+        aid = ""
+        try:
+            aid = path_el.CurrentAutomationId or "" if path_el is not None else ""
+        except Exception:
+            aid = ""
+        lines.append(f"地址栏元素 id: {aid or '(未命中已知 id，走控件扫描)'}")
+        pane_aids = []
+        for el in pane_els:
+            try:
+                pane_aids.append(el.CurrentAutomationId or "(无)")
+            except Exception:
+                pane_aids.append("(读取失败)")
+        lines.append(f"窗格元素 id: {pane_aids or '无'}")
+    except Exception as exc:
+        lines.append(f"UIA 检查异常: {exc}")
+    lines.append("结论: " + ("正常" if st.get("path") else "未取到路径，请把本文件发给维护者"))
+    return "\n".join(lines)
+
+
+def _win_title(hwnd: int) -> str:
+    n = u32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(n + 1)
+    u32.GetWindowTextW(hwnd, buf, n + 1)
+    return buf.value
+
+
 def find_oc_window() -> int:
-    """找到 OneCommander 主窗口句柄（可见、非最小化、面积最大的那个）。"""
+    """找到 OneCommander 主窗口句柄。
+
+    只按「进程名 + 面积」判定，不强制 IsWindowVisible：部分环境（虚拟桌面、
+    DWM 特殊窗口）里主窗口的 visible 标志为 0，强制判断会导致完全找不到窗口。
+    """
     found: list[tuple[int, int]] = []
 
     def cb(hwnd, _lparam):
-        if not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
-            return True
         n = _proc_name(hwnd)
-        if n.lower() in (x.lower() for x in OC_PROCESS_NAMES):
-            r = wintypes.RECT()
-            u32.GetWindowRect(hwnd, ctypes.byref(r))
-            area = (r.right - r.left) * (r.bottom - r.top)
-            if area > 200000:
-                found.append((area, hwnd))
+        if n.lower() not in (x.lower() for x in OC_PROCESS_NAMES):
+            return True
+        if u32.IsIconic(hwnd):
+            return True
+        r = wintypes.RECT()
+        u32.GetWindowRect(hwnd, ctypes.byref(r))
+        w, h = r.right - r.left, r.bottom - r.top
+        if w < 400 or h < 300:
+            return True
+        title = _win_title(hwnd).strip().lower()
+        if title in ("hidden window", "mode indicator", "onecommander connector"):
+            return True
+        score = w * h
+        if u32.IsWindowVisible(hwnd):
+            score += 1 << 40          # 可见的优先，但不可见的也不排除
+        found.append((score, hwnd))
         return True
 
     u32.EnumWindows(EnumWindowsProc(cb), 0)
@@ -254,6 +368,160 @@ def _rect_of(el) -> tuple[int, int, int, int]:
     return (r.left, r.top, r.right, r.bottom)
 
 
+# ---------------------------------------------------------------- 元素定位（跨版本）
+# 不同 OneCommander 版本的 UI 框架不同，AutomationId 不保证一致：
+#   3.108 起（Rapidrive 框架）：地址栏 CurrentPathGet，文件列表 flb
+#   早期版本（WPF）：地址栏/列表的 AutomationId 可能是别的名字，甚至没有
+# 所以先按候选 id 找，找不到再按控件类型扫描。
+PATH_AIDS = ("CurrentPathGet", "CurrentPath", "CurrentPathSet",
+             "AddressBar", "PathBar", "PathBox", "FilePathBox")
+PANE_AIDS = ("flb", "FileList", "files", "ListView")
+CT_EDIT = 50004      # ControlType Edit
+CT_LIST = 50008      # ControlType List
+CT_DATAGRID = 50029  # ControlType DataGrid
+CT_TEXT = 50020      # ControlType Text
+
+
+def _value_of(el, UIA) -> str:
+    try:
+        vp = el.GetCurrentPattern(UIA.UIA_ValuePatternId).QueryInterface(
+            UIA.IUIAutomationValuePattern)
+        return (vp.CurrentValue or "").strip()
+    except Exception:
+        return ""
+
+
+def _name_of(el) -> str:
+    try:
+        return (el.CurrentName or "").strip()
+    except Exception:
+        return ""
+
+
+def _looks_like_dir(v: str) -> bool:
+    if not v or len(v) < 3:
+        return False
+    if not (re.match(r"^[A-Za-z]:[\\/]", v) or v.startswith("\\\\") or v.startswith("/")):
+        return False
+    return os.path.isdir(v)
+
+
+def _alive(el) -> bool:
+    """comtypes 在元素为空时会返回内部指针为 NULL 的包装对象，访问属性即抛异常。"""
+    if el is None:
+        return False
+    try:
+        el.CurrentControlType
+        return True
+    except Exception:
+        return False
+
+
+def _iter_desc(root, uia, max_nodes: int = 5000, max_depth: int = 16):
+    """深度优先遍历整棵 UIA 树。
+
+    不用 FindFirst/FindAll：不同 comtypes 与 UIA 组合下这两个方法会返回空包装
+    对象（内部指针为 NULL），而 RawViewWalker 在各版本上表现一致。
+    """
+    walker = uia.RawViewWalker
+    count = 0
+
+    def walk(el, depth):
+        nonlocal count
+        while el is not None:
+            if count >= max_nodes or not _alive(el):
+                return
+            count += 1
+            yield el, depth
+            if depth < max_depth:
+                try:
+                    child = walker.GetFirstChildElement(el)
+                except Exception:
+                    child = None
+                if child is not None:
+                    yield from walk(child, depth + 1)
+            try:
+                el = walker.GetNextSiblingElement(el)
+            except Exception:
+                return
+
+    try:
+        start = walker.GetFirstChildElement(root)
+    except Exception:
+        return
+    if start is not None:
+        yield from walk(start, 1)
+
+
+def scan_oc(root, uia, UIA):
+    """一次遍历同时找出地址栏元素与两个窗格元素。
+
+    返回 (path_el, pane_els)。path_el 的取值优先级：
+    候选 AutomationId → 值为目录的 Edit → 名字为目录的 Text。
+    """
+    path_el = None
+    path_edit = None
+    path_text = None
+    pane_aid, pane_ct = [], []
+
+    for el, _depth in _iter_desc(root, uia):
+        try:
+            aid = (el.CurrentAutomationId or "")
+            ct = el.CurrentControlType
+        except Exception:
+            continue
+        if path_el is None and aid in PATH_AIDS and (_value_of(el, UIA) or _name_of(el)):
+            path_el = el
+        if path_edit is None and ct == CT_EDIT and _looks_like_dir(_value_of(el, UIA)):
+            path_edit = el
+        if path_text is None and ct == CT_TEXT and _looks_like_dir(_name_of(el)):
+            path_text = el
+        r = _safe_rect(el)
+        if r is None:
+            continue
+        w, h = r[2] - r[0], r[3] - r[1]
+        if aid in PANE_AIDS and w > 80 and h > 80:
+            pane_aid.append(el)
+        elif ct in (CT_LIST, CT_DATAGRID) and aid != "pathlistbox" and w > 120 and h > 120:
+            pane_ct.append(el)
+
+    # 优先用 id 命中的窗格；没有就退回按控件类型扫到的
+    panes = pane_aid or pane_ct
+    # 同矩形去重（嵌套容器会重复），再按面积取最大的两个
+    uniq, seen = [], set()
+    for el in panes:
+        r = _safe_rect(el)
+        if r is None or r in seen:
+            continue
+        seen.add(r)
+        uniq.append((el, r))
+    if len(uniq) > 2:
+        uniq.sort(key=lambda x: (x[1][2] - x[1][0]) * (x[1][3] - x[1][1]), reverse=True)
+        uniq = uniq[:2]
+    uniq.sort(key=lambda x: x[1][0])
+    return (path_el or path_edit or path_text), [el for el, _ in uniq]
+
+
+def find_path_element(root, uia, UIA):
+    """兼容旧调用：只取地址栏元素。"""
+    return scan_oc(root, uia, UIA)[0]
+
+
+def find_pane_elements(root, uia, UIA) -> list:
+    """兼容旧调用：只取窗格元素。"""
+    return scan_oc(root, uia, UIA)[1]
+
+
+def _safe_rect(el):
+    try:
+        r = _rect_of(el)
+    except Exception:
+        return None
+    if r[2] <= r[0] or r[3] <= r[1]:
+        return None
+    return r
+
+
 def read_oc_state(hwnd: int) -> dict | None:
     """返回 {path, panes:[rect...], focused_pane:int|None}（整树遍历，约 460ms，仅自检用）。"""
     uia = _uia()
@@ -262,30 +530,19 @@ def read_oc_state(hwnd: int) -> dict | None:
         root = uia.ElementFromHandle(hwnd)
     except Exception:
         return None
+    if not _alive(root):
+        return None
     out: dict = {"path": None, "panes": [], "focused_pane": None}
 
-    # 活跃目录
-    cond = uia.CreatePropertyCondition(UIA.UIA_AutomationIdPropertyId, "CurrentPathGet")
-    arr = root.FindAll(5, cond)  # TreeScope_Descendants
-    for i in range(arr.Length):
-        el = arr.GetElement(i).QueryInterface(UIA.IUIAutomationElement)
-        try:
-            vp = el.GetCurrentPattern(UIA.UIA_ValuePatternId).QueryInterface(UIA.IUIAutomationValuePattern)
-            v = vp.CurrentValue
-            if v:
-                out["path"] = v
-                break
-        except Exception:
-            pass
+    # 活跃目录与窗格（一次遍历）
+    path_el, pane_els = scan_oc(root, uia, UIA)
+    if path_el is not None:
+        out["path"] = _value_of(path_el, UIA) or _name_of(path_el) or None
 
-    # 窗格
-    cond = uia.CreatePropertyCondition(UIA.UIA_AutomationIdPropertyId, "flb")
-    arr = root.FindAll(5, cond)
     panes = []
-    for i in range(arr.Length):
-        el = arr.GetElement(i).QueryInterface(UIA.IUIAutomationElement)
-        r = _rect_of(el)
-        if r[2] - r[0] > 80 and r[3] - r[1] > 80:
+    for el in pane_els:
+        r = _safe_rect(el)
+        if r and r[2] - r[0] > 80 and r[3] - r[1] > 80:
             panes.append(r)
     panes.sort(key=lambda r: r[0])
     out["panes"] = panes
@@ -476,36 +733,32 @@ class OcWatcher(QtCore.QThread):
         try:
             uia, UIA = _uia(), _types()
             root = uia.ElementFromHandle(self.hwnd)
-            cond = uia.CreatePropertyCondition(UIA.UIA_AutomationIdPropertyId, "CurrentPathGet")
-            e = root.FindFirst(5, cond)
-            if e is None:
-                self._path_el = None
-                return False
-            self._path_el = e.QueryInterface(UIA.IUIAutomationElement)
-            cond = uia.CreatePropertyCondition(UIA.UIA_AutomationIdPropertyId, "flb")
-            arr = root.FindAll(5, cond)
-            els = [arr.GetElement(i).QueryInterface(UIA.IUIAutomationElement)
-                   for i in range(arr.Length)]
-            self._pane_els = els
+            self._path_el, self._pane_els = scan_oc(root, uia, UIA)
             self._disc_at = now
-            return bool(els)
-        except Exception:
+            if self._path_el is None:
+                self._log("未找到地址栏元素（OneCommander 版本可能不同），已尝试 "
+                          + "/".join(PATH_AIDS) + " 与控件扫描")
+                return False
+            return bool(self._pane_els)
+        except Exception as exc:
             self._path_el = None
             self._pane_els = []
+            self._log(f"UIA 定位失败：{exc}")
             return False
 
     def _read_path(self) -> str | None:
         el = self._path_el
         if el is None:
             return None
-        try:
-            UIA = _types()
-            vp = el.GetCurrentPattern(UIA.UIA_ValuePatternId).QueryInterface(
-                UIA.IUIAutomationValuePattern)
-            return vp.CurrentValue or None
-        except Exception:
-            self._path_el = None
-            return None
+        UIA = _types()
+        v = _value_of(el, UIA)
+        if v:
+            return v
+        n = _name_of(el)          # 非编辑态地址栏只有 Name
+        if _looks_like_dir(n):
+            return n
+        self._path_el = None      # 元素失效，下一轮重建
+        return None
 
     def _read_panes(self) -> list:
         out = []
@@ -1371,6 +1624,26 @@ class Hud(QtWidgets.QWidget):
 
 
 def main():
+    if "--probe" in sys.argv:
+        txt = probe_report()
+        path = os.path.join(os.path.dirname(CONFIG_PATH), "probe.txt")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(txt + "\n")
+        except Exception:
+            path = "(写入失败)"
+        print(txt)
+        print("\n已保存:", path)
+        # 打包成 --noconsole 后没有控制台，用弹窗把结果交出去
+        try:
+            if sys.stdout is None or getattr(sys, "frozen", False):
+                ctypes.windll.user32.MessageBoxW(
+                    0, txt + "\n\n已保存到:\n" + path, "SvnHud 诊断", 0x40)
+        except Exception:
+            pass
+        return
+
     if os.name == "nt":
         # PySide6 打包后 Qt 不再自带字体目录，显式指向系统字体
         os.environ.setdefault("QT_QPA_FONTDIR",
